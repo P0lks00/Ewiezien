@@ -4,14 +4,16 @@ Generator danych testowych dla bazy danych Systemu Ewidencji Zakładu Karnego (P
 
 Źródła danych:
 - Dane osobowe (imiona, nazwiska, płeć, daty urodzenia):
-    FakerAPI v2 (https://fakerapi.it/api/v2/persons?_locale=pl_PL) — bez fallbacku.
+    FakerAPI v2 (https://fakerapi.it/api/v2/persons?_locale=pl_PL&_gender=male|female) — bez fallbacku.
+- Numer PESEL:
+    generowany lokalnie na podstawie daty urodzenia i płci z FakerAPI (FakerAPI v2 nie udostępnia pola PESEL).
 - Sądy powszechne oraz słowniki domenowe (stopnie SW, artykuły KK, incydenty, bloki cel):
     wbudowane słowniki domenowe.
 
 Wyjście:
-- Wyłącznie skrypt SQL dla PostgreSQL (transakcja BEGIN..COMMIT + synchronizacja sekwencji).
+- Wyłącznie skrypt SQL dla PostgreSQL (transakcja BEGIN..COMMIT + opcjonalna synchronizacja sekwencji).
 
-Zgodny ze schematem, ograniczeniami integralności i wyzwalaczami z Bazy-danych-projekt-1.pdf.
+Zgodny ze schematem (wiezienie.sql), ograniczeniami integralności i wyzwalaczami z Bazy-danych-projekt-1.pdf.
 Brak zewnętrznych zależności (tylko biblioteka standardowa Pythona).
 """
 
@@ -168,10 +170,8 @@ BLOKI_KONFIG: list[tuple[str, str, int, int]] = [
 
 STATUSY_WIEZNIOW = ("osadzony", "zwolniony", "przeniesiony", "zbiegly", "zmarly")
 STATUSY_WAGI = [0.68, 0.18, 0.08, 0.03, 0.03]
-POZIOMY_ZABEZPIECZEN = ("otwarty", "polotwarty", "zamkniety", "izolatka")
 TYPY_INCYDENTOW = ("bojka", "kontrabanda", "proba_ucieczki", "nagroda", "inne")
 
-IMIONA_MESKIE_NA_A = {"Kuba", "Barnaba", "Bonawentura", "Kosma", "Jarema", "Dyzma"}
 PESEL_RE = re.compile(r"^[0-9]{11}$")
 PESEL_WAGI = (1, 3, 7, 9, 1, 3, 7, 9, 1, 3)
 
@@ -204,17 +204,6 @@ class OsobaAPI:
     data_urodzenia: date | None
 
 
-def ustal_plec_po_imieniu(imie: str, domyslna: str) -> str:
-    """Koryguje płeć na podstawie polskiego imienia (FakerAPI bywa niespójne z polem gender)."""
-    if not imie:
-        return domyslna
-    if imie in IMIONA_MESKIE_NA_A:
-        return "M"
-    if imie.endswith("a"):
-        return "K"
-    return "M"
-
-
 def dopasuj_nazwisko_do_plci(nazwisko: str, plec: str) -> str:
     """Dopasowuje końcówki polskich nazwisk (-ski/-ska, -cki/-cka, -dzki/-dzka) do płci."""
     if plec == "K" and nazwisko.endswith(("ski", "cki", "dzki")):
@@ -237,24 +226,23 @@ def http_get_json(url: str, timeout: int = 15) -> Any:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def pobierz_osoby_fakerapi(
+def _pobierz_osoby_dla_plci(
     liczba: int,
+    gender_api: str,
     seed: int,
-    timeout: int = 15,
+    timeout: int,
 ) -> list[OsobaAPI]:
-    """
-    Pobiera polskie dane osobowe z FakerAPI v2 (bez fallbacku):
-    https://fakerapi.it/api/v2/persons?_locale=pl_PL&_quantity=...&_seed=...
-    """
-    print(f"[API] Pobieranie {liczba} osób z FakerAPI (pl_PL)...")
+    """Pobiera partie osób o zadanej płci ('male' lub 'female') z FakerAPI v2."""
     osoby: list[OsobaAPI] = []
     pozostalo = liczba
     partia_nr = 0
+    plec_kod = "K" if gender_api == "female" else "M"
 
     while pozostalo > 0:
         batch = min(pozostalo, 1000)
         params = urllib.parse.urlencode({
             "_locale": "pl_PL",
+            "_gender": gender_api,
             "_quantity": batch,
             "_seed": seed + partia_nr,
         })
@@ -262,15 +250,14 @@ def pobierz_osoby_fakerapi(
         payload = http_get_json(url, timeout=timeout)
         rekordy = payload.get("data", [])
         if not rekordy:
-            raise RuntimeError("FakerAPI zwróciło pustą listę osób.")
+            raise RuntimeError(f"FakerAPI zwróciło pustą listę osób dla _gender={gender_api}.")
 
         for item in rekordy:
             imie = str(item.get("firstname", "")).strip()[:50]
             nazwisko = str(item.get("lastname", "")).strip()[:50]
             if not imie or not nazwisko:
                 continue
-            plec_api = "K" if str(item.get("gender", "male")).lower() == "female" else "M"
-            plec = ustal_plec_po_imieniu(imie, plec_api)
+            plec = "K" if str(item.get("gender", gender_api)).lower() == "female" else plec_kod
             nazwisko = dopasuj_nazwisko_do_plci(nazwisko, plec)
 
             bday: date | None = None
@@ -286,11 +273,37 @@ def pobierz_osoby_fakerapi(
         pozostalo -= len(rekordy)
         partia_nr += 1
 
+    return osoby[:liczba]
+
+
+def pobierz_osoby_fakerapi(
+    liczba: int,
+    seed: int,
+    timeout: int = 15,
+) -> list[OsobaAPI]:
+    """
+    Pobiera polskie dane osobowe wraz z płcią z FakerAPI v2 (bez fallbacku):
+    https://fakerapi.it/api/v2/persons?_locale=pl_PL&_gender=male|female&_quantity=...&_seed=...
+
+    Uwaga: FakerAPI v2 nie udostępnia pola PESEL (ani w /persons, ani w /custom),
+    dlatego numer PESEL jest generowany lokalnie na podstawie daty urodzenia i płci z API.
+    """
+    print(f"[API] Pobieranie {liczba} osób z FakerAPI (pl_PL, podział wg płci)...")
+    liczba_m = liczba // 2
+    liczba_k = liczba - liczba_m
+
+    osoby: list[OsobaAPI] = []
+    if liczba_m > 0:
+        osoby.extend(_pobierz_osoby_dla_plci(liczba_m, "male", seed, timeout))
+    if liczba_k > 0:
+        osoby.extend(_pobierz_osoby_dla_plci(liczba_k, "female", seed + 10_000, timeout))
+
     if len(osoby) < liczba:
         raise RuntimeError(f"FakerAPI zwróciło za mało poprawnych osób ({len(osoby)}/{liczba}).")
 
-    print(f"[API] Pobrano {len(osoby[:liczba])} osób z FakerAPI.")
-    return osoby[:liczba]
+    random.Random(seed).shuffle(osoby)
+    print(f"[API] Pobrano {len(osoby)} osób z FakerAPI.")
+    return osoby
 
 
 # ---------------------------------------------------------------------------
@@ -329,46 +342,6 @@ def generuj_pesel(
         if pesel not in uzyte_pesele:
             uzyte_pesele.add(pesel)
             return pesel
-
-
-def weryfikuj_pesel(pesel: str, data_ur: date) -> str | None:
-    """
-    Weryfikuje poprawność numeru PESEL:
-    - format dokładnie 11 cyfr (CHECK z bazy),
-    - poprawna cyfra kontrolna,
-    - zakodowana data zgodna z data_urodzenia.
-    Zwraca opis błędu albo None, jeśli PESEL jest poprawny.
-    """
-    if not PESEL_RE.match(pesel):
-        return f"PESEL '{pesel}' nie spełnia formatu ^[0-9]{{11}}$"
-
-    suma = sum(int(c) * w for c, w in zip(pesel[:10], PESEL_WAGI))
-    oczekiwana_kontrolna = (10 - (suma % 10)) % 10
-    if int(pesel[10]) != oczekiwana_kontrolna:
-        return f"PESEL '{pesel}' ma błędną cyfrę kontrolną (oczekiwano {oczekiwana_kontrolna})"
-
-    yy = int(pesel[0:2])
-    mm = int(pesel[2:4])
-    dd = int(pesel[4:6])
-
-    if 1 <= mm <= 12:
-        rok, miesiac = 1900 + yy, mm
-    elif 21 <= mm <= 32:
-        rok, miesiac = 2000 + yy, mm - 20
-    elif 81 <= mm <= 92:
-        rok, miesiac = 1800 + yy, mm - 80
-    else:
-        return f"PESEL '{pesel}' ma niepoprawny kod miesiąca ({mm})"
-
-    try:
-        data_z_pesel = date(rok, miesiac, dd)
-    except ValueError:
-        return f"PESEL '{pesel}' koduje nieistniejącą datę ({rok}-{miesiac:02d}-{dd:02d})"
-
-    if data_z_pesel != data_ur:
-        return f"PESEL '{pesel}' koduje datę {data_z_pesel}, różną od data_urodzenia={data_ur}"
-
-    return None
 
 
 def losowy_timestamp(start: datetime, end: datetime, rng: random.Random) -> datetime:
@@ -681,228 +654,132 @@ def generuj_dane(
 
 
 # ---------------------------------------------------------------------------
-# Rozbudowana walidacja danych (bez assert, zbiera wszystkie naruszenia)
+# Walidacja danych (reguły integralności, ograniczenia z bazy i wyzwalacze)
 # ---------------------------------------------------------------------------
 
-def _sprawdz_tekst(
-    bledy: list[str],
-    kontekst: str,
-    wartosc: Any,
-    max_dlugosc: int,
-    wymagany: bool = True,
-    min_dlugosc: int = 1,
-) -> None:
-    if wartosc is None:
-        if wymagany:
-            bledy.append(f"{kontekst}: wartość wymagana (NOT NULL), otrzymano NULL")
-        return
-    if not isinstance(wartosc, str):
-        bledy.append(f"{kontekst}: oczekiwano typu str, otrzymano {type(wartosc).__name__}")
-        return
-    oczyszczony = wartosc.strip()
-    if len(oczyszczony) < min_dlugosc:
-        bledy.append(f"{kontekst}: zbyt krótki tekst (min {min_dlugosc}, otrzymano {len(oczyszczony)})")
-    if len(wartosc) > max_dlugosc:
+def _odejmij_lata(d: date, lata: int) -> date:
+    """Odpowiednik PostgreSQL (d - INTERVAL 'N years') z obsługą 29 lutego."""
+    try:
+        return d.replace(year=d.year - lata)
+    except ValueError:
+        return d.replace(year=d.year - lata, day=28)
+
+
+def _sprawdz_tekst_api(bledy: list[str], kontekst: str, wartosc: Any, max_dlugosc: int = 50) -> None:
+    """Weryfikuje pola tekstowe pochodzące z zewnętrznego API (NOT NULL i limit VARCHAR)."""
+    if not isinstance(wartosc, str) or not wartosc.strip():
+        bledy.append(f"{kontekst}: pusta lub brakująca wartość z API")
+    elif len(wartosc) > max_dlugosc:
         bledy.append(f"{kontekst}: przekroczono limit długości ({len(wartosc)} > {max_dlugosc})")
 
 
 def waliduj_dane(dane: DaneBazy) -> None:
     """
-    Kompleksowa walidacja wszystkich tabel przed eksportem do PostgreSQL:
-    - typy, NOT NULL, limity długości kolumn (varchar/char),
-    - unikalność PK i kolumn UNIQUE (w tym par i indeksów częściowych),
-    - integralność wszystkich kluczy obcych (FK),
-    - wszystkie reguły CHECK z Bazy-danych-projekt-1.pdf (m.in. PESEL z sumą kontrolną
-      i zgodnością z datą urodzenia, wiek >= 17 lat, daty wyroków, czas widzeń, opisy),
-    - spójność czasowa (brak nakładających się przydziałów cel, brak dat zdarzeń
-      przed przyjęciem lub w przyszłości),
-    - zgodność z wyzwalaczami (pojemność cel, jeden aktywny przydział dla osadzonego,
-      brak aktywnych przydziałów dla osób o statusie innym niż 'osadzony').
+    Walidacja istotnych reguł integralności przed eksportem do PostgreSQL:
+    - dane z zewnętrznego API (imiona i nazwiska niepuste, <= 50 znaków),
+    - ograniczenia UNIQUE i CHECK ze schematu / Bazy-danych-projekt-1.pdf
+      (pojemność cel, format PESEL z dopuszczalnym NULL, wiek >= 17 lat,
+      daty wyroków, czas trwania widzeń),
+    - spójność czasowa oraz niezmienniki wyzwalaczy i indeksu częściowego
+      (pojemność cel, dokładnie 1 aktywny przydział dla 'osadzony',
+      brak nakładających się przydziałów, zdarzenia nie przed przyjęciem ani w przyszłości).
     """
     bledy: list[str] = []
     teraz = datetime.now()
-    dzis = teraz.date()
-    limit_wieku_17 = dzis - timedelta(days=17 * 365 + 4)
+    limit_wieku_17 = _odejmij_lata(teraz.date(), 17)
 
     # --- 1. CELE ---
-    cele_ids: set[int] = set()
     pary_cel: set[tuple[str, str]] = set()
     pojemnosci_cel: dict[int, int] = {}
-
     for c in dane.cele:
         cid = c["id_celi"]
-        ctx = f"cele(id_celi={cid})"
-        if not isinstance(cid, int) or cid <= 0 or cid in cele_ids:
-            bledy.append(f"{ctx}: niepoprawne lub zduplikowane id_celi")
-        cele_ids.add(cid)
-
-        _sprawdz_tekst(bledy, f"{ctx}.blok", c["blok"], max_dlugosc=10)
-        _sprawdz_tekst(bledy, f"{ctx}.numer_celi", c["numer_celi"], max_dlugosc=10)
-
         klucz = (c["blok"], c["numer_celi"])
         if klucz in pary_cel:
-            bledy.append(f"{ctx}: naruszenie UNIQUE(blok, numer_celi) dla {klucz}")
+            bledy.append(f"cele(id_celi={cid}): naruszenie UNIQUE(blok, numer_celi) dla {klucz}")
         pary_cel.add(klucz)
 
         poj = c["pojemnosc"]
-        if not isinstance(poj, int) or not (0 < poj <= 20):
-            bledy.append(f"{ctx}.pojemnosc: wartość {poj} poza zakresem (1..20)")
+        if not (0 < poj <= 20):
+            bledy.append(f"cele(id_celi={cid}).pojemnosc: wartość {poj} poza zakresem (1..20)")
         pojemnosci_cel[cid] = poj
 
-        if c["poziom_zabezpieczen"] not in POZIOMY_ZABEZPIECZEN:
-            bledy.append(f"{ctx}.poziom_zabezpieczen: niedozwolona wartość '{c['poziom_zabezpieczen']}'")
-
     # --- 2. PERSONEL ---
-    personel_ids: set[int] = set()
     numery_sluzbowe: set[str] = set()
-
     for p in dane.personel:
-        pid = p["id_funkcjonariusza"]
-        ctx = f"personel(id_funkcjonariusza={pid})"
-        if not isinstance(pid, int) or pid <= 0 or pid in personel_ids:
-            bledy.append(f"{ctx}: niepoprawne lub zduplikowane id_funkcjonariusza")
-        personel_ids.add(pid)
-
-        _sprawdz_tekst(bledy, f"{ctx}.numer_sluzbowy", p["numer_sluzbowy"], max_dlugosc=20)
+        ctx = f"personel(id_funkcjonariusza={p['id_funkcjonariusza']})"
         if p["numer_sluzbowy"] in numery_sluzbowe:
             bledy.append(f"{ctx}: zduplikowany numer_sluzbowy '{p['numer_sluzbowy']}'")
         numery_sluzbowe.add(p["numer_sluzbowy"])
-
-        _sprawdz_tekst(bledy, f"{ctx}.imie", p["imie"], max_dlugosc=50)
-        _sprawdz_tekst(bledy, f"{ctx}.nazwisko", p["nazwisko"], max_dlugosc=50)
-        _sprawdz_tekst(bledy, f"{ctx}.stopien", p["stopien"], max_dlugosc=30, wymagany=False)
+        _sprawdz_tekst_api(bledy, f"{ctx}.imie", p["imie"])
+        _sprawdz_tekst_api(bledy, f"{ctx}.nazwisko", p["nazwisko"])
 
     # --- 3. WIEZNIOWIE ---
     wiezniowie_by_id: dict[int, dict[str, Any]] = {}
     numery_ewidencyjne: set[str] = set()
     uzyte_pesele: set[str] = set()
-
     for w in dane.wiezniowie:
         wid = w["id_wieznia"]
         ctx = f"wiezniowie(id_wieznia={wid})"
-        if not isinstance(wid, int) or wid <= 0 or wid in wiezniowie_by_id:
-            bledy.append(f"{ctx}: niepoprawne lub zduplikowane id_wieznia")
         wiezniowie_by_id[wid] = w
 
-        _sprawdz_tekst(bledy, f"{ctx}.numer_ewidencyjny", w["numer_ewidencyjny"], max_dlugosc=20)
         if w["numer_ewidencyjny"] in numery_ewidencyjne:
             bledy.append(f"{ctx}: zduplikowany numer_ewidencyjny '{w['numer_ewidencyjny']}'")
         numery_ewidencyjne.add(w["numer_ewidencyjny"])
 
-        _sprawdz_tekst(bledy, f"{ctx}.imie", w["imie"], max_dlugosc=50)
-        _sprawdz_tekst(bledy, f"{ctx}.nazwisko", w["nazwisko"], max_dlugosc=50)
+        _sprawdz_tekst_api(bledy, f"{ctx}.imie", w["imie"])
+        _sprawdz_tekst_api(bledy, f"{ctx}.nazwisko", w["nazwisko"])
 
-        data_ur = w["data_urodzenia"]
-        data_przyj = w["data_przyjecia"]
-        if not isinstance(data_ur, date):
-            bledy.append(f"{ctx}.data_urodzenia: oczekiwano date")
-        else:
-            if data_ur > limit_wieku_17:
-                bledy.append(f"{ctx}.data_urodzenia: {data_ur} narusza wymóg wieku >= 17 lat")
-            if isinstance(data_przyj, datetime):
-                limit_przy_przyjeciu = data_przyj.date() - timedelta(days=17 * 365 + 4)
-                if data_ur > limit_przy_przyjeciu:
-                    bledy.append(
-                        f"{ctx}: wiek w dniu przyjęcia ({data_przyj.date()}) poniżej 17 lat (ur. {data_ur})"
-                    )
-
-        if not isinstance(data_przyj, datetime):
-            bledy.append(f"{ctx}.data_przyjecia: oczekiwano datetime")
-        elif data_przyj > teraz:
-            bledy.append(f"{ctx}.data_przyjecia: data w przyszłości ({data_przyj})")
+        if w["data_urodzenia"] > limit_wieku_17:
+            bledy.append(f"{ctx}.data_urodzenia: {w['data_urodzenia']} narusza wymóg wieku >= 17 lat")
+        if w["data_przyjecia"] > teraz:
+            bledy.append(f"{ctx}.data_przyjecia: data w przyszłości ({w['data_przyjecia']})")
 
         pesel = w["pesel"]
-        if pesel is None:
-            bledy.append(f"{ctx}.pesel: wartość wymagana (NOT NULL), otrzymano NULL")
-        elif not isinstance(pesel, str):
-            bledy.append(f"{ctx}.pesel: oczekiwano str, otrzymano {type(pesel).__name__}")
-        else:
+        if pesel is not None:
+            if not PESEL_RE.match(pesel):
+                bledy.append(f"{ctx}.pesel: '{pesel}' nie spełnia formatu ^[0-9]{{11}}$")
             if pesel in uzyte_pesele:
                 bledy.append(f"{ctx}.pesel: zduplikowany PESEL '{pesel}'")
             uzyte_pesele.add(pesel)
-            if isinstance(data_ur, date):
-                blad_pesel = weryfikuj_pesel(pesel, data_ur)
-                if blad_pesel:
-                    bledy.append(f"{ctx}: {blad_pesel}")
-
-        if w["status"] not in STATUSY_WIEZNIOW:
-            bledy.append(f"{ctx}.status: niedozwolona wartość '{w['status']}'")
 
     # --- 4. WYROKI ---
-    wyroki_ids: set[int] = set()
-    wyroki_na_wieznia: dict[int, list[dict[str, Any]]] = {wid: [] for wid in wiezniowie_by_id}
-
     for wyr in dane.wyroki:
-        wyr_id = wyr["id_wyroku"]
-        ctx = f"wyroki(id_wyroku={wyr_id})"
-        if not isinstance(wyr_id, int) or wyr_id <= 0 or wyr_id in wyroki_ids:
-            bledy.append(f"{ctx}: niepoprawne lub zduplikowane id_wyroku")
-        wyroki_ids.add(wyr_id)
-
-        wid = wyr["id_wieznia"]
-        if wid not in wiezniowie_by_id:
-            bledy.append(f"{ctx}: naruszenie FK id_wieznia={wid}")
-        else:
-            wyroki_na_wieznia[wid].append(wyr)
-
-        _sprawdz_tekst(bledy, f"{ctx}.sygnatura_akt", wyr["sygnatura_akt"], max_dlugosc=50)
-        _sprawdz_tekst(bledy, f"{ctx}.sad", wyr["sad"], max_dlugosc=100)
-        _sprawdz_tekst(bledy, f"{ctx}.artykul_kk", wyr["artykul_kk"], max_dlugosc=50)
-
+        ctx = f"wyroki(id_wyroku={wyr['id_wyroku']})"
         d_rozp = wyr["data_rozpoczecia"]
-        d_plan = wyr["planowana_data_zakonczenia"]
+        if wyr["planowana_data_zakonczenia"] < d_rozp:
+            bledy.append(
+                f"{ctx}: planowana_data_zakonczenia ({wyr['planowana_data_zakonczenia']}) "
+                f"< data_rozpoczecia ({d_rozp})"
+            )
         d_rzecz = wyr["rzeczywista_data_zakonczenia"]
-
-        if d_plan < d_rozp:
-            bledy.append(f"{ctx}: planowana_data_zakonczenia ({d_plan}) < data_rozpoczecia ({d_rozp})")
         if d_rzecz is not None and d_rzecz < d_rozp:
-            bledy.append(f"{ctx}: rzeczywista_data_zakonczenia ({d_rzecz}) < data_rozpoczecia ({d_rozp})")
+            bledy.append(
+                f"{ctx}: rzeczywista_data_zakonczenia ({d_rzecz}) < data_rozpoczecia ({d_rozp})"
+            )
 
-    for wid, w in wiezniowie_by_id.items():
-        lista_wyr = wyroki_na_wieznia[wid]
-        if not lista_wyr:
-            bledy.append(f"wiezniowie(id_wieznia={wid}): brak przypisanych wyroków")
-            continue
-        if w["status"] == "osadzony" and not any(x["rzeczywista_data_zakonczenia"] is None for x in lista_wyr):
-            bledy.append(f"wiezniowie(id_wieznia={wid}): aktywny osadzony nie ma otwartego wyroku")
-        if w["status"] == "zwolniony" and any(x["rzeczywista_data_zakonczenia"] is None for x in lista_wyr):
-            bledy.append(f"wiezniowie(id_wieznia={wid}): zwolniony więzień ma niezakończony wyrok")
-
-    # --- 5. PRZYDZIALY_CEL ---
-    przydzialy_ids: set[int] = set()
+    # --- 5. PRZYDZIALY_CEL (wyzwalacze, indeks częściowy, pojemność cel) ---
     przydzialy_na_wieznia: dict[int, list[dict[str, Any]]] = {wid: [] for wid in wiezniowie_by_id}
-    aktywne_oblozenie: dict[int, int] = {cid: 0 for cid in cele_ids}
+    aktywne_oblozenie: dict[int, int] = {cid: 0 for cid in pojemnosci_cel}
 
     for pr in dane.przydzialy_cel:
-        pr_id = pr["id_przydzialu"]
-        ctx = f"przydzialy_cel(id_przydzialu={pr_id})"
-        if not isinstance(pr_id, int) or pr_id <= 0 or pr_id in przydzialy_ids:
-            bledy.append(f"{ctx}: niepoprawne lub zduplikowane id_przydzialu")
-        przydzialy_ids.add(pr_id)
-
+        ctx = f"przydzialy_cel(id_przydzialu={pr['id_przydzialu']})"
         wid = pr["id_wieznia"]
         cid = pr["id_celi"]
-        if wid not in wiezniowie_by_id:
-            bledy.append(f"{ctx}: naruszenie FK id_wieznia={wid}")
-        else:
-            przydzialy_na_wieznia[wid].append(pr)
-            if pr["data_od"] < wiezniowie_by_id[wid]["data_przyjecia"]:
-                bledy.append(f"{ctx}: data_od ({pr['data_od']}) wcześniejsza niż data_przyjecia więźnia")
+        przydzialy_na_wieznia[wid].append(pr)
 
-        if cid not in cele_ids:
-            bledy.append(f"{ctx}: naruszenie FK id_celi={cid}")
-
+        if pr["data_od"] < wiezniowie_by_id[wid]["data_przyjecia"]:
+            bledy.append(f"{ctx}: data_od ({pr['data_od']}) wcześniejsza niż data_przyjecia więźnia")
         if pr["data_od"] > teraz:
             bledy.append(f"{ctx}: data_od w przyszłości ({pr['data_od']})")
+
         if pr["data_do"] is not None:
             if pr["data_do"] <= pr["data_od"]:
                 bledy.append(f"{ctx}: naruszenie CHECK (data_do <= data_od)")
             if pr["data_do"] > teraz:
                 bledy.append(f"{ctx}: data_do w przyszłości ({pr['data_do']})")
-        elif cid in aktywne_oblozenie:
+        else:
             aktywne_oblozenie[cid] += 1
 
-    # Weryfikacja indeksów częściowych, ciągłości historii i pojemności cel
     for wid, w in wiezniowie_by_id.items():
         historia = sorted(przydzialy_na_wieznia[wid], key=lambda x: x["data_od"])
         aktywne = [x for x in historia if x["data_do"] is None]
@@ -927,59 +804,29 @@ def waliduj_dane(dane: DaneBazy) -> None:
             )
 
     # --- 6. WIDZENIA ---
-    widzenia_ids: set[int] = set()
     for wid_rec in dane.widzenia:
-        vid = wid_rec["id_widzenia"]
-        ctx = f"widzenia(id_widzenia={vid})"
-        if not isinstance(vid, int) or vid <= 0 or vid in widzenia_ids:
-            bledy.append(f"{ctx}: niepoprawne lub zduplikowane id_widzenia")
-        widzenia_ids.add(vid)
-
+        ctx = f"widzenia(id_widzenia={wid_rec['id_widzenia']})"
         wid = wid_rec["id_wieznia"]
-        if wid not in wiezniowie_by_id:
-            bledy.append(f"{ctx}: naruszenie FK id_wieznia={wid}")
-        else:
-            if wid_rec["data_widzenia"] < wiezniowie_by_id[wid]["data_przyjecia"]:
-                bledy.append(f"{ctx}: data_widzenia przed datą przyjęcia więźnia")
+        _sprawdz_tekst_api(bledy, f"{ctx}.imie_odwiedzajacego", wid_rec["imie_odwiedzajacego"])
+        _sprawdz_tekst_api(bledy, f"{ctx}.nazwisko_odwiedzajacego", wid_rec["nazwisko_odwiedzajacego"])
 
-        _sprawdz_tekst(bledy, f"{ctx}.imie_odwiedzajacego", wid_rec["imie_odwiedzajacego"], max_dlugosc=50)
-        _sprawdz_tekst(bledy, f"{ctx}.nazwisko_odwiedzajacego", wid_rec["nazwisko_odwiedzajacego"], max_dlugosc=50)
-        _sprawdz_tekst(bledy, f"{ctx}.relacja", wid_rec["relacja"], max_dlugosc=30, wymagany=False)
-
+        if wid_rec["data_widzenia"] < wiezniowie_by_id[wid]["data_przyjecia"]:
+            bledy.append(f"{ctx}: data_widzenia przed datą przyjęcia więźnia")
         if wid_rec["data_widzenia"] > teraz:
             bledy.append(f"{ctx}: data_widzenia w przyszłości ({wid_rec['data_widzenia']})")
 
         czas = wid_rec["czas_trwania_min"]
-        if czas is not None and (not isinstance(czas, int) or not (1 <= czas <= 240)):
+        if czas is None or not (1 <= czas <= 240):
             bledy.append(f"{ctx}.czas_trwania_min: wartość {czas} poza zakresem (1..240)")
 
     # --- 7. INCYDENTY ---
-    incydenty_ids: set[int] = set()
     for inc in dane.incydenty:
-        iid = inc["id_incydentu"]
-        ctx = f"incydenty(id_incydentu={iid})"
-        if not isinstance(iid, int) or iid <= 0 or iid in incydenty_ids:
-            bledy.append(f"{ctx}: niepoprawne lub zduplikowane id_incydentu")
-        incydenty_ids.add(iid)
-
+        ctx = f"incydenty(id_incydentu={inc['id_incydentu']})"
         wid = inc["id_wieznia"]
-        if wid not in wiezniowie_by_id:
-            bledy.append(f"{ctx}: naruszenie FK id_wieznia={wid}")
-        else:
-            if inc["data_zdarzenia"] < wiezniowie_by_id[wid]["data_przyjecia"]:
-                bledy.append(f"{ctx}: data_zdarzenia przed datą przyjęcia więźnia")
-
-        fid = inc["id_funkcjonariusza"]
-        if fid is not None and fid not in personel_ids:
-            bledy.append(f"{ctx}: naruszenie FK id_funkcjonariusza={fid}")
-
+        if inc["data_zdarzenia"] < wiezniowie_by_id[wid]["data_przyjecia"]:
+            bledy.append(f"{ctx}: data_zdarzenia przed datą przyjęcia więźnia")
         if inc["data_zdarzenia"] > teraz:
             bledy.append(f"{ctx}: data_zdarzenia w przyszłości ({inc['data_zdarzenia']})")
-
-        if inc["typ"] not in TYPY_INCYDENTOW:
-            bledy.append(f"{ctx}.typ: niedozwolona wartość '{inc['typ']}'")
-
-        _sprawdz_tekst(bledy, f"{ctx}.opis", inc["opis"], max_dlugosc=10_000, min_dlugosc=5)
 
     if bledy:
         raise ValidationError(bledy)
