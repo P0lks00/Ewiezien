@@ -6,7 +6,7 @@ BEGIN;
 
 -- 1. Kartoteka główna osadzonych
 CREATE TABLE wiezniowie (
-    id_wieznia        INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    id_wieznia        INT PRIMARY KEY,
     numer_ewidencyjny VARCHAR(20) NOT NULL UNIQUE,
     pesel             CHAR(11) UNIQUE,
     imie              VARCHAR(50) NOT NULL,
@@ -20,7 +20,7 @@ COMMENT ON COLUMN wiezniowie.status IS 'Wartości: osadzony, zwolniony, przenies
 
 -- 2. Orzeczenia sądowe
 CREATE TABLE wyroki (
-    id_wyroku                  INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    id_wyroku                  INT PRIMARY KEY,
     id_wieznia                 INT NOT NULL,
     sygnatura_akt              VARCHAR(50) NOT NULL,
     sad                        VARCHAR(100) NOT NULL,
@@ -36,7 +36,7 @@ CREATE TABLE wyroki (
 
 -- 3. Infrastruktura zakwaterowania
 CREATE TABLE cele (
-    id_celi             INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    id_celi             INT PRIMARY KEY,
     blok                VARCHAR(10) NOT NULL,
     numer_celi          VARCHAR(10) NOT NULL,
     pojemnosc           INT NOT NULL,
@@ -49,7 +49,7 @@ COMMENT ON COLUMN cele.poziom_zabezpieczen IS 'Wartości: otwarty, polotwarty, z
 
 -- 4. Historia i bieżące zakwaterowanie (tabela asocjacyjna M:N)
 CREATE TABLE przydzialy_cel (
-    id_przydzialu INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    id_przydzialu INT PRIMARY KEY,
     id_wieznia    INT NOT NULL,
     id_celi       INT NOT NULL,
     data_od       TIMESTAMP NOT NULL DEFAULT now(),
@@ -67,7 +67,7 @@ COMMENT ON COLUMN przydzialy_cel.data_do IS 'NULL oznacza aktualną celę';
 
 -- 5. Kadra funkcjonariuszy
 CREATE TABLE personel (
-    id_funkcjonariusza INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    id_funkcjonariusza INT PRIMARY KEY,
     numer_sluzbowy     VARCHAR(20) NOT NULL UNIQUE,
     imie               VARCHAR(50) NOT NULL,
     nazwisko           VARCHAR(50) NOT NULL,
@@ -76,7 +76,7 @@ CREATE TABLE personel (
 
 -- 6. Rejestr zdarzeń nadzwyczajnych i nagród
 CREATE TABLE incydenty (
-    id_incydentu       INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    id_incydentu       INT PRIMARY KEY,
     id_wieznia         INT NOT NULL,
     id_funkcjonariusza INT,
     data_zdarzenia     TIMESTAMP NOT NULL DEFAULT now(),
@@ -95,7 +95,7 @@ COMMENT ON COLUMN incydenty.typ IS 'Wartości: bojka, kontrabanda, proba_ucieczk
 
 -- 7. Rejestr odwiedzin
 CREATE TABLE widzenia (
-    id_widzenia            INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    id_widzenia            INT PRIMARY KEY,
     id_wieznia             INT NOT NULL,
     imie_odwiedzajacego    VARCHAR(50) NOT NULL,
     nazwisko_odwiedzajacego VARCHAR(50) NOT NULL,
