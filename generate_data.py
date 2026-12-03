@@ -1,21 +1,4 @@
 #!/usr/bin/env python3
-"""
-Generator danych testowych dla bazy danych Systemu Ewidencji Zakładu Karnego (PostgreSQL).
-
-Źródła danych:
-- Dane osobowe (imiona, nazwiska, płeć, daty urodzenia):
-    FakerAPI v2 (https://fakerapi.it/api/v2/persons?_locale=pl_PL&_gender=male|female) — bez fallbacku.
-- Numer PESEL:
-    generowany lokalnie na podstawie daty urodzenia i płci z FakerAPI (FakerAPI v2 nie udostępnia pola PESEL).
-- Sądy powszechne oraz słowniki domenowe (stopnie SW, artykuły KK, incydenty, bloki cel):
-    wbudowane słowniki domenowe.
-
-Wyjście:
-- Wyłącznie skrypt SQL dla PostgreSQL (transakcja BEGIN..COMMIT + opcjonalna synchronizacja sekwencji).
-
-Zgodny ze schematem (wiezienie.sql), ograniczeniami integralności i wyzwalaczami z Bazy-danych-projekt-1.pdf.
-Brak zewnętrznych zależności (tylko biblioteka standardowa Pythona).
-"""
 
 from __future__ import annotations
 
@@ -31,9 +14,8 @@ from pathlib import Path
 from typing import Any
 
 
-# ---------------------------------------------------------------------------
 # Słowniki domenowe (sądy oraz wartości charakterystyczne dla zakładu karnego)
-# ---------------------------------------------------------------------------
+
 
 SADY = [
     "Sąd Rejonowy dla m.st. Warszawy w Warszawie",
@@ -176,9 +158,8 @@ PESEL_RE = re.compile(r"^[0-9]{11}$")
 PESEL_WAGI = (1, 3, 7, 9, 1, 3, 7, 9, 1, 3)
 
 
-# ---------------------------------------------------------------------------
 # Wyjątek walidacji
-# ---------------------------------------------------------------------------
+
 
 class ValidationError(ValueError):
     """Błąd naruszenia reguł integralności danych przed eksportem do SQL."""
@@ -192,9 +173,8 @@ class ValidationError(ValueError):
         super().__init__(f"{naglowek}\n{szczegoly}")
 
 
-# ---------------------------------------------------------------------------
-# Klient FakerAPI v2 (bez fallbacku)
-# ---------------------------------------------------------------------------
+# Klient FakerAPI v2
+
 
 @dataclass
 class OsobaAPI:
@@ -205,7 +185,6 @@ class OsobaAPI:
 
 
 def dopasuj_nazwisko_do_plci(nazwisko: str, plec: str) -> str:
-    """Dopasowuje końcówki polskich nazwisk (-ski/-ska, -cki/-cka, -dzki/-dzka) do płci."""
     if plec == "K" and nazwisko.endswith(("ski", "cki", "dzki")):
         return nazwisko[:-1] + "a"
     if plec == "M" and nazwisko.endswith(("ska", "cka", "dzka")):
@@ -281,14 +260,7 @@ def pobierz_osoby_fakerapi(
     seed: int,
     timeout: int = 15,
 ) -> list[OsobaAPI]:
-    """
-    Pobiera polskie dane osobowe wraz z płcią z FakerAPI v2 (bez fallbacku):
-    https://fakerapi.it/api/v2/persons?_locale=pl_PL&_gender=male|female&_quantity=...&_seed=...
-
-    Uwaga: FakerAPI v2 nie udostępnia pola PESEL (ani w /persons, ani w /custom),
-    dlatego numer PESEL jest generowany lokalnie na podstawie daty urodzenia i płci z API.
-    """
-    print(f"[API] Pobieranie {liczba} osób z FakerAPI (pl_PL, podział wg płci)...")
+    print(f"[API] Pobieranie {liczba} osób z FakerAPI")
     liczba_m = liczba // 2
     liczba_k = liczba - liczba_m
 
@@ -306,9 +278,8 @@ def pobierz_osoby_fakerapi(
     return osoby
 
 
-# ---------------------------------------------------------------------------
 # Pomocnicze funkcje domenowe (PESEL, znaczniki czasu)
-# ---------------------------------------------------------------------------
+
 
 def generuj_pesel(
     data_ur: date,
@@ -316,7 +287,6 @@ def generuj_pesel(
     uzyte_pesele: set[str],
     rng: random.Random,
 ) -> str:
-    """Generuje poprawny i unikalny 11-cyfrowy numer PESEL z cyfrą kontrolną."""
     rok = data_ur.year
     miesiac = data_ur.month
     dzien = data_ur.day
@@ -352,10 +322,6 @@ def losowy_timestamp(start: datetime, end: datetime, rng: random.Random) -> date
     return start + timedelta(seconds=rng.randint(0, delta_sek))
 
 
-# ---------------------------------------------------------------------------
-# Struktury rekordów
-# ---------------------------------------------------------------------------
-
 @dataclass
 class DaneBazy:
     cele: list[dict[str, Any]]
@@ -367,9 +333,6 @@ class DaneBazy:
     incydenty: list[dict[str, Any]]
 
 
-# ---------------------------------------------------------------------------
-# Główna logika generowania
-# ---------------------------------------------------------------------------
 
 def generuj_dane(
     liczba_wiezniow: int,
@@ -382,7 +345,6 @@ def generuj_dane(
     teraz = datetime.now().replace(microsecond=0) - timedelta(hours=1)
     dzis = teraz.date()
 
-    # Pula osób z FakerAPI: personel + więźniowie + odwiedzający
     liczba_odwiedzajacych_pula = max(50, liczba_wiezniow * 2)
     lacznie_osob = liczba_personelu + liczba_wiezniow + liczba_odwiedzajacych_pula
     osoby_api = pobierz_osoby_fakerapi(liczba=lacznie_osob, seed=seed, timeout=timeout)
@@ -653,12 +615,11 @@ def generuj_dane(
     return dane
 
 
-# ---------------------------------------------------------------------------
 # Walidacja danych (reguły integralności, ograniczenia z bazy i wyzwalacze)
-# ---------------------------------------------------------------------------
+
 
 def _odejmij_lata(d: date, lata: int) -> date:
-    """Odpowiednik PostgreSQL (d - INTERVAL 'N years') z obsługą 29 lutego."""
+    """Odpowiednik PostgreSQL (d - INTERVAL 'N years')"""
     try:
         return d.replace(year=d.year - lata)
     except ValueError:
@@ -757,7 +718,7 @@ def waliduj_dane(dane: DaneBazy) -> None:
                 f"{ctx}: rzeczywista_data_zakonczenia ({d_rzecz}) < data_rozpoczecia ({d_rozp})"
             )
 
-    # --- 5. PRZYDZIALY_CEL (wyzwalacze, indeks częściowy, pojemność cel) ---
+    # --- 5. PRZYDZIALY_CEL ---
     przydzialy_na_wieznia: dict[int, list[dict[str, Any]]] = {wid: [] for wid in wiezniowie_by_id}
     aktywne_oblozenie: dict[int, int] = {cid: 0 for cid in pojemnosci_cel}
 
@@ -832,9 +793,8 @@ def waliduj_dane(dane: DaneBazy) -> None:
         raise ValidationError(bledy)
 
 
-# ---------------------------------------------------------------------------
 # Eksport do SQL (PostgreSQL)
-# ---------------------------------------------------------------------------
+
 
 def sql_val(val: Any) -> str:
     if val is None:
@@ -898,7 +858,7 @@ def eksportuj_sql(dane: DaneBazy, sciezka: Path) -> None:
             dane.personel,
         )
 
-        f.write("-- 3. Więźniowie (początkowo status 'osadzony' dla zgodności z wyzwalaczami)\n")
+        f.write("-- 3. Więźniowie\n")
         wiezniowie_start = [{**w, "status": "osadzony"} for w in dane.wiezniowie]
         zapisz_insert_batch(
             f,
@@ -962,7 +922,7 @@ def eksportuj_sql(dane: DaneBazy, sciezka: Path) -> None:
                 )
             f.write("\n")
 
-        f.write("-- 9. Synchronizacja sekwencji (jeśli tabele używają SERIAL / IDENTITY)\n")
+        f.write("-- 9. Synchronizacja sekwencji\n")
         f.write(
             "DO $$\n"
             "DECLARE\n"
@@ -994,9 +954,7 @@ def eksportuj_sql(dane: DaneBazy, sciezka: Path) -> None:
         f.write("COMMIT;\n")
 
 
-# ---------------------------------------------------------------------------
 # CLI
-# ---------------------------------------------------------------------------
 
 def dodatnia_liczba(wartosc: str) -> int:
     liczba = int(wartosc)
@@ -1007,7 +965,7 @@ def dodatnia_liczba(wartosc: str) -> int:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Generator danych testowych PostgreSQL dla bazy danych Zakładu Karnego."
+        description="Generator danych testowych PostgreSQL dla bazy danych projektu Ewiezien."
     )
     parser.add_argument(
         "--wiezniowie", type=dodatnia_liczba, default=100,
