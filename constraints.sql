@@ -1,7 +1,7 @@
 BEGIN;
 
 -- ----------------------------------------------------------------------------
-wiezniowie oraz wyroki
+-- wiezniowie oraz wyroki
 -- ----------------------------------------------------------------------------
 
 ALTER TABLE wiezniowie
@@ -33,7 +33,7 @@ ALTER TABLE wyroki
         CHECK (rzeczywista_data_zakonczenia IS NULL OR rzeczywista_data_zakonczenia >= data_rozpoczecia);
 
 -- ----------------------------------------------------------------------------
-cele oraz przydzialy_cel
+-- cele oraz przydzialy_cel
 -- ----------------------------------------------------------------------------
 
 ALTER TABLE cele
@@ -56,7 +56,7 @@ CREATE UNIQUE INDEX idx_jeden_aktywny_przydzial
     WHERE data_do IS NULL;
 
 -- ----------------------------------------------------------------------------
-personel, incydenty oraz widzenia
+-- personel, incydenty oraz widzenia
 -- ----------------------------------------------------------------------------
 
 ALTER TABLE personel
